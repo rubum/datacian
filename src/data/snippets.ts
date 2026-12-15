@@ -211,7 +211,7 @@ export const DOC_SECTIONS: DocSection[] = [
       'INSERT INTO accepts an optional column list and one or more VALUES tuples.',
       'UPDATE and DELETE accept an optional WHERE clause. Without it the statement affects the whole table.',
       'Column types are INT, REAL, TEXT and BOOL. Constraints: PRIMARY KEY, NOT NULL, UNIQUE, DEFAULT.',
-      "Single-quoted strings escape an embedded quote by doubling it.",
+      'Single-quoted strings escape an embedded quote by doubling it.',
     ],
     example: "INSERT INTO reefs (id, name, region) VALUES (9, 'Tide Pool', 'Pacific');",
   },
