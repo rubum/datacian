@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+target/
+
+# Local database journals
+*.log
+datacian.log
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Local scratch / design references
+*.png
