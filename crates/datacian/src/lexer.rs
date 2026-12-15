@@ -695,13 +695,13 @@ mod tests {
 
     #[test]
     fn utf8_positions_are_bytes_while_columns_are_characters() {
-        let toks = tokens("SELECT 'h\u00e9llo', caf\u00e9 FROM t");
+        let toks = tokens("SELECT 'héllo', café FROM t");
         assert_eq!(toks[0].kind, TokenKind::Word("SELECT".into()));
-        assert_eq!(toks[1].kind, TokenKind::StringLit("h\u00e9llo".into()));
+        assert_eq!(toks[1].kind, TokenKind::StringLit("héllo".into()));
         assert_eq!((toks[1].pos, toks[1].line, toks[1].column), (7, 1, 8));
         assert_eq!(toks[2].kind, sym(","));
         assert_eq!((toks[2].pos, toks[2].line, toks[2].column), (15, 1, 15));
-        assert_eq!(toks[3].kind, TokenKind::Word("caf\u00e9".into()));
+        assert_eq!(toks[3].kind, TokenKind::Word("café".into()));
         assert_eq!((toks[3].pos, toks[3].line, toks[3].column), (17, 1, 17));
         assert_eq!(toks[4].kind, TokenKind::Word("FROM".into()));
         assert_eq!((toks[4].pos, toks[4].line, toks[4].column), (23, 1, 22));
