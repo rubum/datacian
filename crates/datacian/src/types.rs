@@ -298,7 +298,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// RFC 3339 rendering: `2026-12-15T09:30:30.000Z`.
+/// RFC 3339 rendering: `2026-12-15T09:30:00.000Z`.
 pub fn iso8601_from_millis(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
