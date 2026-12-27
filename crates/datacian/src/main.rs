@@ -18,6 +18,8 @@ OPTIONS:
     --data <PATH>        Journal file to persist and replay (default: in-memory)
     --web-root <DIR>     Directory of built UI assets to serve (default: ./dist)
     --no-web             API only, never serve static assets
+    --allow-origin <URL> Allow cross-origin API calls from URL (repeatable; default: none)
+    --token <SECRET>     Require x-datacian-token (or Bearer) on /api/* (default: off)
     -h, --help           Show this help
     -V, --version        Show version
 ";
@@ -27,6 +29,8 @@ fn main() -> ExitCode {
     let mut port: u16 = 8787;
     let mut data: Option<PathBuf> = None;
     let mut web: Option<PathBuf> = Some(PathBuf::from("dist"));
+    let mut allowed_origins: Vec<String> = Vec::new();
+    let mut token: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -56,6 +60,16 @@ fn main() -> ExitCode {
                 None => return fail("--web-root requires a directory"),
             },
             "--no-web" => web = None,
+            "--allow-origin" => match args.next() {
+                Some(v) if v.trim().is_empty() => return fail("--allow-origin requires an origin"),
+                Some(v) => allowed_origins.push(v.trim().trim_end_matches('/').to_string()),
+                None => return fail("--allow-origin requires an origin"),
+            },
+            "--token" => match args.next() {
+                Some(v) if v.trim().is_empty() => return fail("--token requires a value"),
+                Some(v) => token = Some(v.trim().to_string()),
+                None => return fail("--token requires a value"),
+            },
             other => return fail(&format!("unknown argument: {}", other)),
         }
     }
@@ -64,6 +78,8 @@ fn main() -> ExitCode {
         addr: format!("{}:{}", host, port),
         data_path: data,
         web_root: web,
+        allowed_origins,
+        token,
     };
 
     match serve(config) {
