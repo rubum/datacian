@@ -51,25 +51,86 @@ pub fn is_mutating(stmt: &Statement) -> bool {
 /// Parses and executes a (possibly multi-statement) Datacql script.
 ///
 /// All statements must parse before any of them run, and execution stops at the
-/// first runtime error. A successful script containing at least one mutating
-/// statement is appended to the journal as a single replayed unit.
+/// first runtime error. Every mutating statement is journaled as soon as it
+/// succeeds, so the journal always matches committed state even when a later
+/// statement in the same script fails. Records written while an explicit
+/// transaction is open are buffered by `Database` and only reach disk on
+/// `COMMIT`; `ROLLBACK` discards them.
 pub fn run_sql(db: &mut storage::Database, sql: &str) -> DbResult<Vec<QueryResult>> {
     let statements = parser::parse(sql)?;
     if statements.is_empty() {
         return Ok(vec![QueryResult::info("Empty query")]);
     }
-    let mut results = Vec::with_capacity(statements.len());
-    let mut mutating = false;
-    for stmt in &statements {
-        if is_mutating(stmt) {
-            mutating = true;
+    let texts = statement_texts(sql, statements.len());
+    if texts.len() != statements.len() {
+        // Defensive fallback: statement slicing disagreed with the parser, so
+        // journal the script as a single unit once the whole run succeeds.
+        let mut results = Vec::with_capacity(statements.len());
+        let mut mutating = false;
+        for stmt in &statements {
+            mutating |= is_mutating(stmt);
+            results.push(executor::execute(db, stmt)?);
         }
-        results.push(executor::execute(db, stmt)?);
+        if mutating {
+            db.journal(sql)?;
+        }
+        return Ok(results);
     }
-    if mutating {
-        db.journal(sql)?;
+
+    let mut results = Vec::with_capacity(statements.len());
+    for (index, stmt) in statements.iter().enumerate() {
+        results.push(executor::execute(db, stmt)?);
+        match stmt {
+            // Transaction control records bracket the buffered group so replay
+            // reproduces exactly the writes that committed.
+            Statement::Begin => db.journal("BEGIN;")?,
+            Statement::Commit => db.journal("COMMIT;")?,
+            Statement::Rollback => {}
+            _ if is_mutating(stmt) => db.journal(&texts[index])?,
+            _ => {}
+        }
     }
     Ok(results)
+}
+
+/// Splits a script into the exact source text of each statement, aligned with
+/// the statements produced by the parser. Returns an empty vector when the
+/// split cannot be aligned.
+fn statement_texts(sql: &str, expected: usize) -> Vec<String> {
+    let tokens = match lexer::tokenize(sql) {
+        Ok(tokens) => tokens,
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut start: Option<usize> = None;
+    for token in &tokens {
+        match &token.kind {
+            ast::TokenKind::Eof => break,
+            ast::TokenKind::Symbol(sym) if sym.as_str() == ";" => {
+                if let Some(begin) = start.take() {
+                    let end = (token.pos + 1).min(sql.len());
+                    if let Some(text) = sql.get(begin..end) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(token.pos);
+                }
+            }
+        }
+    }
+    if let Some(begin) = start {
+        if let Some(text) = sql.get(begin..) {
+            out.push(text.to_string());
+        }
+    }
+    if out.len() == expected {
+        out
+    } else {
+        Vec::new()
+    }
 }
 
 /// Opens (or creates) a journal-backed database and replays the journal.
@@ -82,6 +143,11 @@ pub fn open_database(path: impl Into<PathBuf>) -> DbResult<storage::Database> {
             run_sql(&mut db, line)?;
         }
         db.set_journal_enabled(true);
+    }
+    // A journal that ends inside an open transaction (torn COMMIT) never
+    // committed, so its tail is discarded instead of leaking into live use.
+    if db.in_transaction() {
+        db.rollback()?;
     }
     Ok(db)
 }
