@@ -34,6 +34,9 @@ pub struct Database {
     journal_file: Option<File>,
     recovery: Vec<String>,
     snapshot: Option<BTreeMap<String, Table>>,
+    /// Records written while a transaction is open. Flushed to disk by `commit`,
+    /// discarded by `rollback`.
+    pending_journal: Vec<String>,
 }
 
 impl Default for Database {
@@ -137,6 +140,7 @@ impl Database {
             journal_file: None,
             recovery: Vec::new(),
             snapshot: None,
+            pending_journal: Vec::new(),
         }
     }
 
@@ -166,6 +170,7 @@ impl Database {
             journal_file: Some(file),
             recovery,
             snapshot: None,
+            pending_journal: Vec::new(),
         })
     }
 
@@ -185,7 +190,27 @@ impl Database {
 
     /// Appends one escaped single-line record to the journal. No-op when
     /// journaling is disabled or the database is in-memory.
+    ///
+    /// Inside an explicit transaction the record is buffered and reaches disk
+    /// only when `commit` runs, so `rollback` can never leave a statement on
+    /// disk that memory no longer holds.
     pub fn journal(&mut self, sql: &str) -> DbResult<()> {
+        if !self.journal_enabled {
+            return Ok(());
+        }
+        if self.path.is_none() {
+            return Ok(());
+        }
+        if self.in_transaction() {
+            self.pending_journal.push(sql.to_string());
+            return Ok(());
+        }
+        self.write_record(sql)
+    }
+
+    /// Writes one escaped record straight to the journal file, bypassing any
+    /// transaction buffering.
+    fn write_record(&mut self, sql: &str) -> DbResult<()> {
         if !self.journal_enabled {
             return Ok(());
         }
@@ -435,6 +460,15 @@ impl Database {
 
     pub fn commit(&mut self) -> DbResult<()> {
         if self.snapshot.take().is_some() {
+            let pending = std::mem::take(&mut self.pending_journal);
+            for (idx, record) in pending.iter().enumerate() {
+                if let Err(err) = self.write_record(record) {
+                    // Keep the unwritten tail buffered so a later commit/retry
+                    // cannot silently drop committed statements.
+                    self.pending_journal = pending[idx..].to_vec();
+                    return Err(err);
+                }
+            }
             Ok(())
         } else {
             Err(DbError::Semantic("no active transaction".to_string()))
@@ -445,6 +479,8 @@ impl Database {
         match self.snapshot.take() {
             Some(snapshot) => {
                 self.tables = snapshot;
+                // Anything journaled during the transaction is discarded with it.
+                self.pending_journal.clear();
                 Ok(())
             }
             None => Err(DbError::Semantic("no active transaction".to_string())),
