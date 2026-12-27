@@ -53,9 +53,10 @@ pub fn is_mutating(stmt: &Statement) -> bool {
 /// All statements must parse before any of them run, and execution stops at the
 /// first runtime error. Every mutating statement is journaled as soon as it
 /// succeeds, so the journal always matches committed state even when a later
-/// statement in the same script fails. Records written while an explicit
+/// statement in the same script fails. Statements written while an explicit
 /// transaction is open are buffered by `Database` and only reach disk on
-/// `COMMIT`; `ROLLBACK` discards them.
+/// `COMMIT`; the `BEGIN` and `ROLLBACK` bracket records are written straight
+/// through so the journal always shows a balanced transaction.
 pub fn run_sql(db: &mut storage::Database, sql: &str) -> DbResult<Vec<QueryResult>> {
     let statements = parser::parse(sql)?;
     if statements.is_empty() {
@@ -82,10 +83,12 @@ pub fn run_sql(db: &mut storage::Database, sql: &str) -> DbResult<Vec<QueryResul
         results.push(executor::execute(db, stmt)?);
         match stmt {
             // Transaction control records bracket the buffered group so replay
-            // reproduces exactly the writes that committed.
-            Statement::Begin => db.journal("BEGIN;")?,
+            // reproduces exactly the writes that committed. BEGIN and ROLLBACK
+            // bypass the buffer: if they were buffered too, a rollback would
+            // discard its own opening record and leave a stray ROLLBACK on disk.
+            Statement::Begin => db.journal_control("BEGIN;")?,
             Statement::Commit => db.journal("COMMIT;")?,
-            Statement::Rollback => {}
+            Statement::Rollback => db.journal_control("ROLLBACK;")?,
             _ if is_mutating(stmt) => db.journal(&texts[index])?,
             _ => {}
         }
@@ -148,6 +151,10 @@ pub fn open_database(path: impl Into<PathBuf>) -> DbResult<storage::Database> {
     // committed, so its tail is discarded instead of leaking into live use.
     if db.in_transaction() {
         db.rollback()?;
+        // Close the bracket on disk as well: left open, every later
+        // autocommit record would replay inside this dead transaction and be
+        // rolled back at the next startup.
+        db.journal("ROLLBACK;")?;
     }
     Ok(db)
 }
@@ -173,5 +180,37 @@ mod tests {
         assert!(is_mutating(&Statement::Begin) == false);
         assert!(is_mutating(&Statement::ShowTables) == false);
         assert!(is_mutating(&Statement::Truncate { table: "t".into() }));
+    }
+
+    #[test]
+    fn torn_transaction_is_sealed_on_disk() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "datacian-torn-{}-{}.log",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(
+            &path,
+            "CREATE TABLE t (id INTEGER);\nBEGIN;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n",
+        )
+        .expect("seed torn journal");
+        {
+            let db = open_database(&path).expect("reopen");
+            assert!(db.has_table("t"));
+            assert!(!db.in_transaction());
+            assert_eq!(db.table("t").expect("table").rows.len(), 0);
+        }
+        {
+            let mut db = open_database(&path).expect("reopen after seal");
+            assert!(!db.in_transaction());
+            run_sql(&mut db, "INSERT INTO t VALUES (3);").expect("autocommit insert");
+        }
+        let db = open_database(&path).expect("third open");
+        assert_eq!(db.table("t").expect("table").rows.len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
