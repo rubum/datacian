@@ -21,8 +21,8 @@ use crate::DbResult;
 
 const JSON_CT: &str = "application/json; charset=utf-8";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for [`serve`].
 #[derive(Debug, Clone)]
@@ -30,6 +30,13 @@ pub struct ServerConfig {
     pub addr: String,
     pub data_path: Option<PathBuf>,
     pub web_root: Option<PathBuf>,
+    /// Browser origins allowed to call `/api/*` cross-origin. Empty (the default)
+    /// means same-origin only: every other origin is refused with 403.
+    pub allowed_origins: Vec<String>,
+    /// Optional shared secret required on `/api/*` via `x-datacian-token` or
+    /// `Authorization: Bearer`. `None` (the default) leaves the API open to
+    /// whatever can reach the listener.
+    pub token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -38,8 +45,51 @@ impl Default for ServerConfig {
             addr: "127.0.0.1:8787".to_string(),
             data_path: None,
             web_root: None,
+            allowed_origins: Vec::new(),
+            token: None,
         }
     }
+}
+
+/// Access rules enforced on every `/api/*` request, derived from [`ServerConfig`].
+#[derive(Debug, Clone, Default)]
+struct Policy {
+    allowed_origins: Vec<String>,
+    token: Option<String>,
+}
+
+impl Policy {
+    fn from_config(config: &ServerConfig) -> Self {
+        Policy {
+            allowed_origins: config.allowed_origins.clone(),
+            token: config.token.clone(),
+        }
+    }
+
+    fn origin_allowed(&self, origin: &str) -> bool {
+        self.allowed_origins.iter().any(|allowed| allowed == origin)
+    }
+
+    fn authorizes(&self, request: &Request) -> bool {
+        match &self.token {
+            None => true,
+            Some(expected) => match request.api_token() {
+                Some(provided) => constant_time_eq(provided.as_bytes(), expected.as_bytes()),
+                None => false,
+            },
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Binds `config.addr` and serves the API (and optional static UI) until the
@@ -65,6 +115,16 @@ pub fn serve(config: ServerConfig) -> DbResult<()> {
     }
 
     let web_root = config.web_root.clone();
+    let policy = Policy::from_config(&config);
+    if policy.token.is_some() {
+        eprintln!("api token required on /api/*");
+    }
+    if !policy.allowed_origins.is_empty() {
+        eprintln!(
+            "cross-origin API access allowed for: {}",
+            policy.allowed_origins.join(", ")
+        );
+    }
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(stream) => stream,
@@ -72,8 +132,9 @@ pub fn serve(config: ServerConfig) -> DbResult<()> {
         };
         let db = Arc::clone(&db);
         let web_root = web_root.clone();
+        let policy = policy.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, &db, web_root.as_deref());
+            let _ = handle_connection(stream, &db, web_root.as_deref(), &policy);
         });
     }
     Ok(())
@@ -85,6 +146,31 @@ struct Request {
     method: String,
     target: String,
     body: Vec<u8>,
+    /// Request headers: lower-cased names, trimmed values, in wire order.
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Shared secret supplied as `x-datacian-token` or `Authorization: Bearer`.
+    fn api_token(&self) -> Option<String> {
+        if let Some(value) = self.header("x-datacian-token") {
+            return Some(value.to_string());
+        }
+        self.header("authorization").and_then(|value| {
+            if value.len() > 7 && value[..7].eq_ignore_ascii_case("bearer ") {
+                Some(value[7..].trim().to_string())
+            } else {
+                None
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,11 +192,12 @@ fn handle_connection(
     mut stream: TcpStream,
     db: &Arc<Mutex<Database>>,
     web_root: Option<&Path>,
+    policy: &Policy,
 ) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     match read_request(&mut stream) {
-        Ok(request) => handle_request(&mut stream, &request, db, web_root),
+        Ok(request) => handle_request(&mut stream, &request, db, web_root, policy),
         Err(message) => write_plain(&mut stream, 400, &message),
     }
 }
@@ -152,7 +239,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     }
 
     let mut content_length: usize = 0;
+    let mut saw_length = false;
     let mut chunked = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -161,19 +250,24 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
             let name = name.trim().to_ascii_lowercase();
             let value = value.trim();
             if name == "content-length" {
+                if saw_length {
+                    return Err("duplicate Content-Length header".to_string());
+                }
+                saw_length = true;
                 content_length = value
                     .parse::<usize>()
                     .map_err(|_| "invalid Content-Length header".to_string())?;
             } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
             }
+            headers.push((name, value.to_string()));
         }
     }
     if chunked {
         return Err("Transfer-Encoding: chunked is not supported; send Content-Length".to_string());
     }
     if content_length > MAX_BODY_BYTES {
-        return Err("request body exceeds the 8 MiB limit".to_string());
+        return Err("request body exceeds the 1 MiB limit".to_string());
     }
 
     let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
@@ -195,6 +289,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
         method,
         target,
         body,
+        headers,
     })
 }
 
@@ -535,20 +630,8 @@ fn handle_request(
     request: &Request,
     db: &Arc<Mutex<Database>>,
     web_root: Option<&Path>,
+    policy: &Policy,
 ) -> io::Result<()> {
-    if request.method == "OPTIONS" {
-        return write_response(
-            stream,
-            204,
-            None,
-            &[],
-            &[
-                ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
-                ("Access-Control-Allow-Headers", "content-type"),
-            ],
-        );
-    }
-
     let (raw_path, _query) = split_target(&request.target);
     let decoded_path = match percent_decode(raw_path) {
         Some(path) => path,
@@ -559,57 +642,98 @@ fn handle_request(
                 None,
                 None,
             );
-            return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[]);
+            return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[], None);
         }
     };
-    if !decoded_path.starts_with('/') {
-        let body = error_json(
-            "BAD_REQUEST",
-            "request target must start with /",
+    let is_api = decoded_path == "/api" || decoded_path.starts_with("/api/");
+
+    // API access rules. Browsers attach `Origin` to every cross-origin request,
+    // including "simple" text/plain POSTs that never issue a preflight, so an
+    // unlisted origin is refused outright instead of merely being denied CORS
+    // headers: dropping the header alone would still let a hostile page mutate
+    // the database through a blind write.
+    let mut cors: Option<&str> = None;
+    if is_api {
+        if let Some(origin) = request.header("origin") {
+            if !policy.origin_allowed(origin) {
+                let body = error_json(
+                    "FORBIDDEN_ORIGIN",
+                    "cross-origin access to the API is not allowed",
+                    None,
+                    None,
+                );
+                return write_response(stream, 403, Some(JSON_CT), body.as_bytes(), &[], None);
+            }
+            cors = Some(origin);
+        }
+        if !policy.authorizes(request) {
+            let body = error_json("UNAUTHORIZED", "missing or invalid API token", None, None);
+            return write_response(stream, 401, Some(JSON_CT), body.as_bytes(), &[], None);
+        }
+    }
+
+    if request.method == "OPTIONS" {
+        let allow_headers = if policy.token.is_some() {
+            "content-type, x-datacian-token"
+        } else {
+            "content-type"
+        };
+        return write_response(
+            stream,
+            204,
             None,
-            None,
+            &[],
+            &[
+                ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                ("Access-Control-Allow-Headers", allow_headers),
+            ],
+            cors,
         );
-        return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[]);
+    }
+
+    if !decoded_path.starts_with('/') {
+        let body = error_json("BAD_REQUEST", "request target must start with /", None, None);
+        return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[], cors);
     }
 
     if let Some(route) = classify_api(&decoded_path) {
         return match route {
             ApiRoute::Query => {
                 if request.method != "POST" {
-                    return method_not_allowed(stream, "POST, OPTIONS");
+                    return method_not_allowed(stream, "POST, OPTIONS", cors);
                 }
-                handle_query(stream, request, db)
+                handle_query(stream, request, db, policy)
             }
             ApiRoute::Schema => {
                 if request.method != "GET" {
-                    return method_not_allowed(stream, "GET, OPTIONS");
+                    return method_not_allowed(stream, "GET, OPTIONS", cors);
                 }
-                handle_schema(stream, db)
+                handle_schema(stream, db, cors)
             }
             ApiRoute::Health => {
                 if request.method != "GET" {
-                    return method_not_allowed(stream, "GET, OPTIONS");
+                    return method_not_allowed(stream, "GET, OPTIONS", cors);
                 }
                 let body = health_json();
-                write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[])
+                write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[], cors)
             }
             ApiRoute::Functions => {
                 if request.method != "GET" {
-                    return method_not_allowed(stream, "GET, OPTIONS");
+                    return method_not_allowed(stream, "GET, OPTIONS", cors);
                 }
                 let body = functions_json();
-                write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[])
+                write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[], cors)
             }
         };
     }
 
-    if decoded_path == "/api" || decoded_path.starts_with("/api/") {
+    if is_api {
         let body = error_json("NOT_FOUND", "unknown API endpoint", None, None);
-        return write_response(stream, 404, Some(JSON_CT), body.as_bytes(), &[]);
+        return write_response(stream, 404, Some(JSON_CT), body.as_bytes(), &[], cors);
     }
 
     if request.method != "GET" {
-        return method_not_allowed(stream, "GET, OPTIONS");
+        return method_not_allowed(stream, "GET, OPTIONS", None);
     }
 
     let root = match web_root {
@@ -620,7 +744,7 @@ fn handle_request(
         StaticResolution::Forbidden => write_plain(stream, 403, "Forbidden"),
         StaticResolution::NotFound => write_plain(stream, 404, "Not Found"),
         StaticResolution::File(path) => match fs::read(&path) {
-            Ok(bytes) => write_response(stream, 200, Some(mime_for_path(&path)), &bytes, &[]),
+            Ok(bytes) => write_response(stream, 200, Some(mime_for_path(&path)), &bytes, &[], None),
             Err(_) => write_plain(stream, 404, "Not Found"),
         },
     }
@@ -630,7 +754,12 @@ fn handle_query(
     stream: &mut TcpStream,
     request: &Request,
     db: &Arc<Mutex<Database>>,
+    policy: &Policy,
 ) -> io::Result<()> {
+    // `handle_request` already refused unlisted origins; echo only an allowed one.
+    let cors = request
+        .header("origin")
+        .filter(|origin| policy.origin_allowed(origin));
     let body_text = match std::str::from_utf8(&request.body) {
         Ok(text) => text,
         Err(_) => {
@@ -640,14 +769,14 @@ fn handle_query(
                 None,
                 None,
             );
-            return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[]);
+            return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[], cors);
         }
     };
     let sql = match parse_query_body(body_text) {
         Ok(sql) => sql,
         Err(message) => {
             let body = error_json("BAD_REQUEST", &message, None, None);
-            return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[]);
+            return write_response(stream, 400, Some(JSON_CT), body.as_bytes(), &[], cors);
         }
     };
 
@@ -666,26 +795,34 @@ fn handle_query(
                 "{{\"ok\":true,\"engine\":\"native\",\"results\":[{}]}}",
                 parts.join(",")
             );
-            write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[])
+            write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[], cors)
         }
         Err(error) => {
             let status = status_for_error(&error);
             let (line, column) = extract_position(error.message());
             let body = error_json(error.code(), error.message(), line, column);
-            write_response(stream, status, Some(JSON_CT), body.as_bytes(), &[])
+            write_response(stream, status, Some(JSON_CT), body.as_bytes(), &[], cors)
         }
     }
 }
 
-fn handle_schema(stream: &mut TcpStream, db: &Arc<Mutex<Database>>) -> io::Result<()> {
+fn handle_schema(
+    stream: &mut TcpStream,
+    db: &Arc<Mutex<Database>>,
+    cors: Option<&str>,
+) -> io::Result<()> {
     let body = {
         let guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         schema_json(&guard)
     };
-    write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[])
+    write_response(stream, 200, Some(JSON_CT), body.as_bytes(), &[], cors)
 }
 
-fn method_not_allowed(stream: &mut TcpStream, allow: &str) -> io::Result<()> {
+fn method_not_allowed(
+    stream: &mut TcpStream,
+    allow: &str,
+    cors: Option<&str>,
+) -> io::Result<()> {
     let body = error_json(
         "METHOD_NOT_ALLOWED",
         "method not allowed for this endpoint",
@@ -698,6 +835,7 @@ fn method_not_allowed(stream: &mut TcpStream, allow: &str) -> io::Result<()> {
         Some(JSON_CT),
         body.as_bytes(),
         &[("Allow", allow)],
+        cors,
     )
 }
 
@@ -882,6 +1020,7 @@ fn write_response(
     content_type: Option<&str>,
     body: &[u8],
     extra_headers: &[(&str, &str)],
+    cors: Option<&str>,
 ) -> io::Result<()> {
     let mut head = String::new();
     head.push_str(&format!(
@@ -889,7 +1028,11 @@ fn write_response(
         status,
         reason_phrase(status)
     ));
-    head.push_str("Access-Control-Allow-Origin: *\r\n");
+    // Only an Origin that matched the configured allowlist is ever echoed back.
+    if let Some(origin) = cors {
+        head.push_str(&format!("Access-Control-Allow-Origin: {}\r\n", origin));
+        head.push_str("Vary: Origin\r\n");
+    }
     if let Some(ct) = content_type {
         head.push_str(&format!("Content-Type: {}\r\n", ct));
     }
@@ -910,7 +1053,14 @@ fn write_response(
 fn write_plain(stream: &mut TcpStream, status: u16, text: &str) -> io::Result<()> {
     let mut body = text.as_bytes().to_vec();
     body.push(b'\n');
-    write_response(stream, status, Some("text/plain; charset=utf-8"), &body, &[])
+    write_response(
+        stream,
+        status,
+        Some("text/plain; charset=utf-8"),
+        &body,
+        &[],
+        None,
+    )
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -918,6 +1068,7 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
