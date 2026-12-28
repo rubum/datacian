@@ -1,0 +1,22 @@
+[package]
+name = "datacian"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Datacian: an embeddable Rust database engine with the Datacql query language"
+license = "MIT"
+
+# Zero third-party dependencies: the engine, HTTP server and journal storage are pure std.
+[dependencies]
+
+[lib]
+name = "datacian"
+path = "src/lib.rs"
+
+[[bin]]
+name = "datacian"
+path = "src/main.rs"
+
+[[bin]]
+name = "datashell"
+path = "src/bin/datashell.rs"
