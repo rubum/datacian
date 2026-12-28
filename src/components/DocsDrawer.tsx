@@ -47,7 +47,11 @@ export function DocsDrawer({ open, onClose, functions }: DocsDrawerProps) {
           {DOC_SECTIONS.map((section) => (
             <section key={section.title} className="docs-section">
               <h3 className="docs-section-title">{section.title}</h3>
-              <p className="docs-section-text">{section.body}</p>
+              {section.body.map((paragraph, index) => (
+                <p className="docs-section-text" key={`${section.title}-${index}`}>
+                  {paragraph}
+                </p>
+              ))}
               {section.example && <pre className="docs-code mono">{section.example}</pre>}
             </section>
           ))}

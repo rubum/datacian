@@ -167,6 +167,8 @@ export interface HistoryPanelProps {
 
 export interface SnippetLibraryProps {
   onPick: (sql: string) => void;
+  /** Queries saved from the editor, shown above the built-in snippets. */
+  saved?: string[];
 }
 
 export interface ChartPanelProps {
@@ -215,6 +217,7 @@ export interface HotkeyHandlers {
   onPalette?: () => void;
   onSave?: () => void;
   onFormat?: () => void;
+  onDocs?: () => void;
   onEscape?: () => void;
   onFocusEditor?: () => void;
 }

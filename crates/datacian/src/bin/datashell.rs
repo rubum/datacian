@@ -309,7 +309,7 @@ fn meta_help_text() -> String {
   .read <file>            Execute a .datacql / .sql script from a file
   .mode table|json|csv    Set the result rendering mode (current: {{mode}})
   .timer on|off           Toggle timings in result footers (current: {{timer}})
-  .clear                  Clear the terminal screen and pending input buffer
+  .clear                  Clear the terminal screen
   .help                   Show this help
   .quit / .exit           Leave {name} (Ctrl-D also works)
 
@@ -450,6 +450,7 @@ fn run_serve(addr: Option<String>, db_path: Option<PathBuf>) -> ExitCode {
         addr,
         data_path: db_path,
         web_root,
+        ..ServerConfig::default()
     };
     match serve(config) {
         Ok(()) => ExitCode::SUCCESS,
@@ -488,6 +489,9 @@ fn scan_sql(sql: &str) -> BufInfo {
     let mut info = BufInfo::default();
     let mut chars = sql.chars().peekable();
     let mut state = ScanState::Normal;
+    // Block comments nest, exactly as the lexer treats them: `/* a /* b */ c */`
+    // is one comment, so a `;` inside the outer body never ends a statement.
+    let mut block_depth: usize = 0;
 
     while let Some(ch) = chars.next() {
         match state {
@@ -503,6 +507,7 @@ fn scan_sql(sql: &str) -> BufInfo {
                 '/' => {
                     if chars.peek() == Some(&'*') {
                         chars.next();
+                        block_depth = 1;
                         state = ScanState::BlockComment;
                     } else {
                         info.has_code = true;
@@ -537,9 +542,15 @@ fn scan_sql(sql: &str) -> BufInfo {
                 }
             }
             ScanState::BlockComment => {
-                if ch == '*' && chars.peek() == Some(&'/') {
+                if ch == '/' && chars.peek() == Some(&'*') {
                     chars.next();
-                    state = ScanState::Normal;
+                    block_depth = block_depth.saturating_add(1);
+                } else if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    block_depth = block_depth.saturating_sub(1);
+                    if block_depth == 0 {
+                        state = ScanState::Normal;
+                    }
                 }
             }
             ScanState::SingleQuote => {

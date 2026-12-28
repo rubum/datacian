@@ -469,7 +469,8 @@ pub fn call_scalar(name: &str, args: &[Value]) -> DbResult<Value> {
                 Some(len) => len.max(0),
                 None => total - begin,
             };
-            let end = (begin + length).clamp(begin, total);
+            // A huge len must clamp to the end of the string, not overflow.
+            let end = begin.saturating_add(length).clamp(begin, total);
             let out: String = chars[begin as usize..end as usize].iter().collect();
             Ok(Value::Text(out))
         }

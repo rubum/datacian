@@ -47,6 +47,17 @@ function isApiOk(res: ApiResponse): res is Extract<ApiResponse, { ok: true }> {
   return res.ok === true;
 }
 
+function readSavedSnippets(): string[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SNIPPET_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [sql, setSql] = useState(STARTER_SQL);
   const [results, setResults] = useState<QueryResult[]>([]);
@@ -68,6 +79,7 @@ export default function App() {
   const [docsOpen, setDocsOpen] = useState(false);
   const [fontSize, setFontSize] = useState(13);
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
+  const [savedSnippets, setSavedSnippets] = useState<string[]>(() => readSavedSnippets());
   const toastSeq = useRef(0);
 
   const pushToast = useCallback((kind: ToastItem['kind'], message: string) => {
@@ -103,12 +115,19 @@ export default function App() {
     let alive = true;
 
     const boot = async () => {
-      const detected = await detectEngine();
-      if (!alive) return;
-      setEngine(detected);
-      await Promise.all([refreshSchema(), refreshMeta()]);
-      if (!alive) return;
-      setEngine(getActiveMode());
+      try {
+        const detected = await detectEngine();
+        if (!alive) return;
+        setEngine(detected);
+        await Promise.all([refreshSchema(), refreshMeta()]);
+      } catch (err) {
+        // A 401 on /api/health when a token is configured, or a native server
+        // that drops mid-boot, must not strand the header on "Detecting…"
+        // with an empty schema and function list.
+        if (alive) pushToast('error', err instanceof Error ? err.message : String(err));
+      } finally {
+        if (alive) setEngine(getActiveMode());
+      }
     };
 
     void boot();
@@ -121,7 +140,7 @@ export default function App() {
       alive = false;
       unsubscribe();
     };
-  }, [refreshSchema, refreshMeta]);
+  }, [refreshSchema, refreshMeta, pushToast]);
 
   /* ---------------- run ---------------- */
   const run = useCallback(
@@ -210,16 +229,15 @@ export default function App() {
   const saveSnippet = useCallback(() => {
     const trimmed = sql.trim();
     if (!trimmed) return;
+    const next = [trimmed, ...savedSnippets.filter((s) => s !== trimmed)].slice(0, 20);
+    setSavedSnippets(next);
     try {
-      const raw = window.localStorage.getItem(LOCAL_SNIPPET_KEY);
-      const saved: string[] = raw ? (JSON.parse(raw) as string[]) : [];
-      const next = [trimmed, ...saved.filter((s) => s !== trimmed)].slice(0, 20);
       window.localStorage.setItem(LOCAL_SNIPPET_KEY, JSON.stringify(next));
       pushToast('success', 'Query saved to snippet library.');
     } catch {
-      pushToast('error', 'Could not save snippet: browser storage is unavailable.');
+      pushToast('error', 'Saved for this session only: browser storage is unavailable.');
     }
-  }, [sql, pushToast]);
+  }, [sql, savedSnippets, pushToast]);
 
   const toggleLocalMode = useCallback(async () => {
     const next = getActiveMode() === 'browser' ? false : true;
@@ -236,6 +254,7 @@ export default function App() {
     onPalette: () => setPaletteOpen((v) => !v),
     onSave: saveSnippet,
     onFormat: handleFormat,
+    onDocs: () => setDocsOpen((open) => !open),
     onEscape: () => {
       setPaletteOpen(false);
       setDocsOpen(false);
@@ -391,7 +410,7 @@ export default function App() {
           {sidebarTab === 'snippets' && (
             <div className="panel sidebar-panel">
               <div className="panel-body scroll-y">
-                <SnippetLibrary onPick={(next) => setSql(next)} />
+                <SnippetLibrary onPick={(next) => setSql(next)} saved={savedSnippets} />
               </div>
             </div>
           )}

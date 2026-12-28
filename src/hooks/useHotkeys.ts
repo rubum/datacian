@@ -57,7 +57,7 @@ export function useHotkeys(handlers: HotkeyHandlers): void {
 
       if (key === 'F1') {
         event.preventDefault();
-        ref.current.onFocusEditor?.();
+        ref.current.onDocs?.();
         return;
       }
     };

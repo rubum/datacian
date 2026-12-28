@@ -705,6 +705,13 @@
   gap: var(--sp-2);
 }
 
+.snippet-group-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
 .snippet-list {
   display: flex;
   flex-direction: column;

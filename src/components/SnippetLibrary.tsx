@@ -12,12 +12,32 @@ const CATEGORIES: { id: SnippetCategory | 'all'; label: string }[] = [
   { id: 'advanced', label: 'Advanced' },
 ];
 
-export function SnippetLibrary({ onPick }: SnippetLibraryProps) {
+export function SnippetLibrary({ onPick, saved = [] }: SnippetLibraryProps) {
   const [filter, setFilter] = useState<SnippetCategory | 'all'>('all');
   const visible = SNIPPETS.filter((s) => filter === 'all' || s.category === filter);
 
   return (
     <div className="snippet-library">
+      {saved.length > 0 && (
+        <div className="snippet-saved">
+          <span className="snippet-group-title">Saved ({saved.length})</span>
+          <ul className="snippet-list">
+            {saved.map((sql, index) => (
+              <li key={`saved-${index}`}>
+                <button
+                  type="button"
+                  className="snippet-item"
+                  onClick={() => onPick(sql)}
+                  title="Load this saved query into the editor"
+                >
+                  <span className="snippet-title">Saved query {index + 1}</span>
+                  <code className="snippet-sql mono">{sql.split('\n')[0]}</code>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="snippet-filters tabs" role="tablist" aria-label="Snippet categories">
         {CATEGORIES.map((c) => (
           <button

@@ -154,13 +154,37 @@ impl Database {
                     .map_err(|err| io_error("cannot create directory for journal", parent, err))?;
             }
         }
-        let file = OpenOptions::new()
+        // Create the journal if it is missing so the read below never races.
+        OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
             .open(&path_buf)
             .map_err(|err| io_error("cannot open journal", &path_buf, err))?;
         let bytes = fs::read(&path_buf)
             .map_err(|err| io_error("cannot read journal", &path_buf, err))?;
+        // A crash can leave a partial final record. It is undecodable, and a
+        // later append would fuse with it into one corrupt line, so cut the
+        // file back to the last complete record before opening for append.
+        let keep = bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |pos| pos + 1);
+        if keep < bytes.len() {
+            let repair = OpenOptions::new()
+                .write(true)
+                .open(&path_buf)
+                .map_err(|err| io_error("cannot open journal for repair", &path_buf, err))?;
+            repair
+                .set_len(keep as u64)
+                .map_err(|err| io_error("cannot truncate journal tail", &path_buf, err))?;
+            repair
+                .sync_data()
+                .map_err(|err| io_error("cannot sync repaired journal", &path_buf, err))?;
+        }
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path_buf)
+            .map_err(|err| io_error("cannot open journal", &path_buf, err))?;
         let recovery = decode_journal(&bytes);
         Ok(Database {
             tables: BTreeMap::new(),
@@ -203,6 +227,20 @@ impl Database {
         }
         if self.in_transaction() {
             self.pending_journal.push(sql.to_string());
+            return Ok(());
+        }
+        self.write_record(sql)
+    }
+
+    /// Appends a transaction-control record (`BEGIN;` / `ROLLBACK;`) that is
+    /// never buffered. The bracket reaches disk immediately so the journal
+    /// always shows a balanced transaction, even when a rollback discards the
+    /// buffered statements in between.
+    pub fn journal_control(&mut self, sql: &str) -> DbResult<()> {
+        if !self.journal_enabled {
+            return Ok(());
+        }
+        if self.path.is_none() {
             return Ok(());
         }
         self.write_record(sql)
@@ -459,20 +497,21 @@ impl Database {
     }
 
     pub fn commit(&mut self) -> DbResult<()> {
-        if self.snapshot.take().is_some() {
-            let pending = std::mem::take(&mut self.pending_journal);
-            for (idx, record) in pending.iter().enumerate() {
-                if let Err(err) = self.write_record(record) {
-                    // Keep the unwritten tail buffered so a later commit/retry
-                    // cannot silently drop committed statements.
-                    self.pending_journal = pending[idx..].to_vec();
-                    return Err(err);
-                }
-            }
-            Ok(())
-        } else {
-            Err(DbError::Semantic("no active transaction".to_string()))
+        if self.snapshot.is_none() {
+            return Err(DbError::Semantic("no active transaction".to_string()));
         }
+        let pending = std::mem::take(&mut self.pending_journal);
+        for (idx, record) in pending.iter().enumerate() {
+            if let Err(err) = self.write_record(record) {
+                // Keep the snapshot and the unwritten tail: the transaction
+                // stays open, so a retry flushes the same bracket instead of
+                // flushing these records inside a later transaction.
+                self.pending_journal = pending[idx..].to_vec();
+                return Err(err);
+            }
+        }
+        self.snapshot = None;
+        Ok(())
     }
 
     pub fn rollback(&mut self) -> DbResult<()> {
@@ -859,6 +898,38 @@ mod tests {
         let mut db = Database::open(&path).expect("open");
         let lines = db.take_recovery_script();
         assert_eq!(lines, vec!["CREATE TABLE t (id INTEGER);".to_string()]);
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_before_the_next_append() {
+        let dir = TempDir::new("torn-repair");
+        let path = dir.path("manual.log");
+        fs::write(
+            &path,
+            "# note\nCREATE TABLE t (id INTEGER);\nINSERT INTO t VALUES (1",
+        )
+        .expect("write manual journal");
+        {
+            let mut db = Database::open(&path).expect("open");
+            assert_eq!(
+                db.take_recovery_script(),
+                vec!["CREATE TABLE t (id INTEGER);".to_string()]
+            );
+            db.journal("INSERT INTO t VALUES (2);").expect("append after repair");
+        }
+        let raw = fs::read_to_string(&path).expect("read");
+        assert_eq!(
+            raw,
+            "# note\nCREATE TABLE t (id INTEGER);\nINSERT INTO t VALUES (2);\n"
+        );
+        let mut db = Database::open(&path).expect("reopen");
+        assert_eq!(
+            db.take_recovery_script(),
+            vec![
+                "CREATE TABLE t (id INTEGER);".to_string(),
+                "INSERT INTO t VALUES (2);".to_string()
+            ]
+        );
     }
 
     #[test]

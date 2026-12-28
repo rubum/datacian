@@ -35,46 +35,6 @@ export function relativeTime(ts: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
-const CLAUSE_KEYWORDS = [
-  'SELECT', 'FROM', 'WHERE', 'GROUP BY', 'HAVING', 'ORDER BY', 'LIMIT', 'OFFSET',
-  'JOIN', 'INNER JOIN', 'LEFT JOIN', 'ON', 'INSERT INTO', 'VALUES', 'UPDATE', 'SET',
-  'DELETE FROM', 'CREATE TABLE', 'DROP TABLE', 'EXPLAIN',
-];
-
-/** Lightweight keyword formatter: uppercases keywords and puts major clauses on their own line. */
-export function formatSql(sql: string): string {
-  const tokens = sql.replace(/\s+/g, ' ').trim();
-  if (!tokens) return sql;
-
-  const protected_: string[] = [];
-  let masked = tokens.replace(/'(?:[^']|'')*'/g, (m) => {
-    protected_.push(m);
-    return `\u0000${protected_.length - 1}\u0000`;
-  });
-
-  const upper = masked.toUpperCase();
-  for (const kw of KEYWORDS_SORTED) {
-    const re = new RegExp(`\\b${kw.replace(/ /g, '\\s+')}\\b`, 'g');
-    masked = masked.replace(re, kw);
-  }
-  void upper;
-
-  for (const kw of CLAUSE_KEYWORDS) {
-    const re = new RegExp(`\\s*\\b${kw.replace(/ /g, '\\s+')}\\b`, 'g');
-    masked = masked.replace(re, `\n${kw}`);
-  }
-  // Re-join multi-word keywords that got split across lines.
-  masked = masked.replace(/\nGROUP\nBY/g, '\nGROUP BY').replace(/\nORDER\nBY/g, '\nORDER BY');
-  masked = masked.replace(/\nINNER\nJOIN/g, '\nINNER JOIN').replace(/\nLEFT\nJOIN/g, '\nLEFT JOIN');
-  masked = masked.replace(/\nINSERT\nINTO/g, '\nINSERT INTO').replace(/\nDELETE\nFROM/g, '\nDELETE FROM');
-  masked = masked.replace(/\nCREATE\nTABLE/g, '\nCREATE TABLE').replace(/\nDROP\nTABLE/g, '\nDROP TABLE');
-
-  masked = masked.replace(/^\n/, '');
-  masked = masked.replace(/\n+ON\b/g, '\n  ON');
-
-  return masked.replace(/\u0000(\d+)\u0000/g, (_, i) => protected_[Number(i)]);
-}
-
 const KEYWORDS_SORTED = [
   'LEFT JOIN', 'INNER JOIN', 'GROUP BY', 'ORDER BY', 'CREATE TABLE', 'DROP TABLE',
   'DELETE FROM', 'INSERT INTO', 'SELECT', 'FROM', 'WHERE', 'HAVING', 'LIMIT', 'OFFSET',
@@ -83,9 +43,103 @@ const KEYWORDS_SORTED = [
   'FUNCTIONS', 'DESCRIBE',
 ];
 
+const CLAUSE_KEYWORDS = [
+  'SELECT', 'FROM', 'WHERE', 'GROUP BY', 'HAVING', 'ORDER BY', 'LIMIT', 'OFFSET',
+  'JOIN', 'INNER JOIN', 'LEFT JOIN', 'ON', 'INSERT INTO', 'VALUES', 'UPDATE', 'SET',
+  'DELETE FROM', 'CREATE TABLE', 'DROP TABLE', 'EXPLAIN',
+];
+
+// One left-to-right scan so a quote inside a comment, a comment marker inside
+// a string, or a doubled quote stays part of its own token.
+const TOKEN_PATTERN = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"/g;
+
+const KEYWORD_PATTERNS: Array<readonly [string, RegExp]> = KEYWORDS_SORTED.map((kw) => [
+  kw,
+  new RegExp(`\\b${kw.replace(/ /g, '\\s+')}\\b`, 'gi'),
+]);
+
+// Longest alternatives first so "DELETE FROM" wins over "FROM" and "LEFT JOIN"
+// over "JOIN" in a single pass, with no split keywords to re-join.
+const CLAUSE_PATTERN = new RegExp(
+  `\\s*\\b(?:${[...CLAUSE_KEYWORDS]
+    .sort((a, b) => b.length - a.length)
+    .map((kw) => kw.replace(/ /g, '\\s+'))
+    .join('|')})\\b`,
+  'gi',
+);
+
+/** Lightweight keyword formatter: uppercases keywords and puts major clauses on their own line. */
+export function formatSql(sql: string): string {
+  const protected_: string[] = [];
+
+  // Strings, quoted identifiers and comments are masked before any whitespace
+  // or case rewrite so their contents survive verbatim.
+  const input = sql.replace(/\r\n?/g, '\n');
+  let masked = input.replace(TOKEN_PATTERN, (token) => {
+    protected_.push(token);
+    return `\u0000${protected_.length - 1}\u0000`;
+  });
+
+  masked = masked.replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').trim();
+  if (!masked) return sql;
+
+  for (const [kw, re] of KEYWORD_PATTERNS) {
+    masked = masked.replace(re, kw);
+  }
+
+  masked = masked.replace(CLAUSE_PATTERN, (match) => `\n${match.trim().toUpperCase()}`);
+  masked = masked.replace(/^\n+/, '').replace(/\n{2,}/g, '\n');
+  masked = masked.replace(/\nON\b/g, '\n  ON');
+
+  return masked.replace(/\u0000(\d+)\u0000/g, (_, i) => protected_[Number(i)]);
+}
+
 export function resultSummary(result: QueryResult | null): string {
   if (!result) return 'No result yet';
   if (result.kind === 'select') return `${result.rows.length} row${result.rows.length === 1 ? '' : 's'} in ${formatMs(result.elapsed_ms)}`;
   if (result.kind === 'mutation' || result.kind === 'ddl') return result.message;
   return result.message || result.kind;
+}
+
+const CSV_SPECIAL = /[",\r\n]/;
+
+function csvField(v: CellValue): string {
+  if (v == null) return '';
+  const raw = typeof v === 'string' ? v : String(v);
+  if (!CSV_SPECIAL.test(raw)) return raw;
+  return `"${raw.replace(/"/g, '""')}"`;
+}
+
+/** RFC 4180 CSV: header row plus one record per row, fields quoted only when needed. */
+export function toCsv(columns: string[], rows: CellValue[][]): string {
+  const lines = [columns.map((c) => csvField(c)).join(',')];
+  for (const row of rows) {
+    lines.push(row.map((cell) => csvField(cell)).join(','));
+  }
+  return lines.join('\r\n');
+}
+
+export function downloadCsv(filename: string, columns: string[], rows: CellValue[][]): void {
+  if (typeof document === 'undefined') return;
+  const blob = new Blob([toCsv(columns, rows)], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
+
+/** Compact duration label: sub-ms shows fractional ms, sub-second whole ms, else seconds. */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms)) return '-';
+  if (ms < 1) return `${ms.toFixed(2)} ms`;
+  if (ms < 1000) {
+    const rounded = Math.round(ms);
+    if (rounded < 1000) return `${rounded} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::storage::Database;
-use crate::types::{json_escape, value_to_json, DbError, Index, Table};
+use crate::types::{json_escape, value_to_json, DbError, Index, QueryResult, Table};
 use crate::DbResult;
 
 const JSON_CT: &str = "application/json; charset=utf-8";
@@ -163,13 +163,9 @@ impl Request {
         if let Some(value) = self.header("x-datacian-token") {
             return Some(value.to_string());
         }
-        self.header("authorization").and_then(|value| {
-            if value.len() > 7 && value[..7].eq_ignore_ascii_case("bearer ") {
-                Some(value[7..].trim().to_string())
-            } else {
-                None
-            }
-        })
+        let value = self.header("authorization")?;
+        let (scheme, token) = value.split_once(char::is_whitespace)?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string())
     }
 }
 
@@ -666,7 +662,11 @@ fn handle_request(
             }
             cors = Some(origin);
         }
-        if !policy.authorizes(request) {
+        // A CORS preflight never carries credentials: browsers omit
+        // `Authorization` and `x-datacian-token` from `OPTIONS`. Requiring a
+        // token there would make `--token` unusable from any cross-origin UI,
+        // so the preflight is answered before the token check runs.
+        if request.method != "OPTIONS" && !policy.authorizes(request) {
             let body = error_json("UNAUTHORIZED", "missing or invalid API token", None, None);
             return write_response(stream, 401, Some(JSON_CT), body.as_bytes(), &[], None);
         }
@@ -782,7 +782,7 @@ fn handle_query(
 
     let outcome = {
         let mut guard = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::run_sql(&mut *guard, &sql)
+        run_request_sql(&mut guard, &sql)
     };
 
     match outcome {
@@ -804,6 +804,30 @@ fn handle_query(
             write_response(stream, status, Some(JSON_CT), body.as_bytes(), &[], cors)
         }
     }
+}
+
+/// Runs one `/api/query` script as a self-contained transaction boundary.
+///
+/// Every request shares one `Database`, so a script that ends with a
+/// transaction still open would hand that transaction to the next client: its
+/// statements would join the bracket, and a later `COMMIT` or `ROLLBACK` from
+/// someone else would publish or discard them. The request therefore clears
+/// any open transaction first, and refuses a script that leaves one open so
+/// the caller learns its `BEGIN` never reached disk.
+fn run_request_sql(db: &mut Database, sql: &str) -> DbResult<Vec<QueryResult>> {
+    if db.in_transaction() {
+        db.rollback()?;
+        db.journal_control("ROLLBACK;")?;
+    }
+    let outcome = crate::run_sql(db, sql);
+    if db.in_transaction() {
+        db.rollback()?;
+        db.journal_control("ROLLBACK;")?;
+        return Err(DbError::Semantic(
+            "transaction left open: end the script with COMMIT or ROLLBACK".to_string(),
+        ));
+    }
+    outcome
 }
 
 fn handle_schema(
@@ -1076,5 +1100,66 @@ fn reason_phrase(status: u16) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_with_headers(headers: &[(&str, &str)]) -> Request {
+        Request {
+            method: "GET".to_string(),
+            target: "/api/health".to_string(),
+            body: Vec::new(),
+            headers: headers
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn api_token_parses_bearer_headers_without_slicing_bytes() {
+        let request = request_with_headers(&[("authorization", "Bearer secret")]);
+        assert_eq!(request.api_token().as_deref(), Some("secret"));
+
+        let request = request_with_headers(&[("authorization", "bearer   padded  ")]);
+        assert_eq!(request.api_token().as_deref(), Some("padded"));
+
+        let request = request_with_headers(&[("authorization", "Bearer\ttabbed")]);
+        assert_eq!(request.api_token().as_deref(), Some("tabbed"));
+
+        // Multi-byte UTF-8 at byte 7 used to panic in the old byte slice.
+        let request = request_with_headers(&[("authorization", "123456\u{e9}")]);
+        assert_eq!(request.api_token(), None);
+
+        let request = request_with_headers(&[("authorization", "Bearer s\u{e9}cret")]);
+        assert_eq!(request.api_token().as_deref(), Some("s\u{e9}cret"));
+
+        let request = request_with_headers(&[("authorization", "Basic abc")]);
+        assert_eq!(request.api_token(), None);
+
+        let request = request_with_headers(&[("authorization", "Bearer")]);
+        assert_eq!(request.api_token(), None);
+
+        let request = request_with_headers(&[
+            ("authorization", "Bearer ignored"),
+            ("x-datacian-token", "header-wins"),
+        ]);
+        assert_eq!(request.api_token().as_deref(), Some("header-wins"));
+    }
+
+    #[test]
+    fn request_boundary_refuses_a_transaction_left_open() {
+        let mut db = Database::new();
+        let err = run_request_sql(&mut db, "BEGIN;")
+            .expect_err("a script that leaves a transaction open must be refused");
+        assert!(matches!(err, DbError::Semantic(_)));
+        assert!(!db.in_transaction(), "the request must not leave a transaction behind");
+
+        let results = run_request_sql(&mut db, "BEGIN; COMMIT;").expect("closed transaction");
+        assert_eq!(results.len(), 2);
+        assert!(!db.in_transaction());
     }
 }

@@ -2,6 +2,23 @@ import { useState } from 'react';
 import type { SchemaExplorerProps } from '@/types';
 import { Icon } from './ui/Icons';
 
+// Mirrors RESERVED_KEYWORDS in crates/datacian/src/ast.rs: a bare word that
+// matches one is read as a keyword, so it has to be delimited.
+const RESERVED = new Set([
+  'SELECT', 'FROM', 'WHERE', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE',
+  'TABLE', 'DROP', 'INDEX', 'UNIQUE', 'PRIMARY', 'KEY', 'NOT', 'NULL', 'DEFAULT', 'AND', 'OR',
+  'ORDER', 'GROUP', 'BY', 'HAVING', 'LIMIT', 'OFFSET', 'ASC', 'DESC', 'JOIN', 'INNER', 'LEFT',
+  'RIGHT', 'CROSS', 'ON', 'AS', 'DISTINCT', 'IS', 'IN', 'BETWEEN', 'LIKE', 'CASE', 'WHEN', 'THEN',
+  'ELSE', 'END', 'CAST', 'EXPLAIN', 'BEGIN', 'COMMIT', 'ROLLBACK', 'SHOW', 'TABLES', 'DESCRIBE',
+  'FUNCTIONS', 'IF', 'EXISTS', 'TRUNCATE', 'TRUE', 'FALSE',
+]);
+
+/** Delimits an identifier only when a bare word would change its meaning. */
+function quoteIdent(name: string): string {
+  const bare = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !RESERVED.has(name.toUpperCase());
+  return bare ? name : `"${name.replace(/"/g, '""')}"`;
+}
+
 export function SchemaExplorer({
   tables,
   loading,
@@ -75,7 +92,7 @@ export function SchemaExplorer({
                   className="icon-btn icon-btn-sm"
                   title={`Insert SELECT for ${table.name}`}
                   aria-label={`Insert SELECT for ${table.name}`}
-                  onClick={() => onInsertText(`SELECT * FROM ${table.name} LIMIT 25;`)}
+                  onClick={() => onInsertText(`SELECT * FROM ${quoteIdent(table.name)} LIMIT 25;`)}
                 >
                   <Icon name="plus" size={13} />
                 </button>
@@ -89,7 +106,7 @@ export function SchemaExplorer({
                         type="button"
                         className="schema-col"
                         title={`Insert ${col.name}`}
-                        onClick={() => onInsertText(col.name)}
+                        onClick={() => onInsertText(quoteIdent(col.name))}
                       >
                         <span className="schema-col-name mono">{col.name}</span>
                         <span className="schema-col-type mono">{col.data_type}</span>
